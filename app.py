@@ -1,5 +1,7 @@
 """Streamlit front end. Run: python -m streamlit run app.py"""
 import os,json
+import math
+import requests
 from pathlib import Path
 from dataclasses import replace
 import numpy as np
@@ -18,8 +20,42 @@ def load_all(folder):
     p=locate(folder);raw=json.loads((p/FILES['pv']).read_text());w=demand_profiles(p/FILES['demand']);tar=tariffs(p/FILES['tariff']);pv,rf,date=financial_inputs(p);return raw,w,tar,pv,rf,date
 @st.cache_data
 def get_solar(raw,offset): return solar_profiles(raw,offset)
-@st.cache_resource
+@st.cache_resource(max_entries=8)
 def make_model(y,w,p): return Model(y,w,p)
+
+def _municipality_from_results(results, bfs):
+    # SearchServer gg25 featureId is the municipality identifier, not the result id.
+    # Never select the first fuzzy name match.
+    for result in results:
+        a=result.get('attrs',{})
+        if a.get('origin')!='gg25' or str(a.get('featureId',''))!=str(int(bfs)):
+            continue
+        try: lat,lon=float(a['lat']),float(a['lon'])
+        except (KeyError,TypeError,ValueError): continue
+        if math.isfinite(lat) and math.isfinite(lon) and 45.7<=lat<=48 and 5.8<=lon<=10.7:
+            return lat,lon
+    return None
+
+@st.cache_data(ttl=86400,max_entries=256,show_spinner=False)
+def municipality_coords(bfs,name):
+    url='https://api3.geo.admin.ch/rest/services/ech/SearchServer'
+    for query in (str(int(bfs)),name):
+        r=requests.get(url,params={'type':'locations','origins':'gg25','searchText':query,'sr':4326,'limit':50},timeout=15)
+        r.raise_for_status()
+        match=_municipality_from_results(r.json().get('results',[]),bfs)
+        if match is not None: return match
+    raise ValueError(f'No exact swisstopo municipality match for FSO ID {bfs}.')
+
+@st.cache_data(ttl=86400,max_entries=12,show_spinner=False)
+def local_pvgis(lat,lon,slope,aspect,mount):
+    result=fetch_pvgis(lat,lon,slope,aspect,mount)
+    # Verify the response before caching or using it.
+    location=result['inputs']['location']
+    if abs(float(location['latitude'])-lat)>0.01 or abs(float(location['longitude'])-lon)>0.01:
+        raise ValueError('PVGIS returned coordinates that differ from the requested site.')
+    _,years=solar_profiles(result,0)
+    if years!=list(range(2019,2024)): raise ValueError('PVGIS did not return all five reference years.')
+    return result
 
 def money(v):return f'CHF {v:,.0f}'
 def num(v):return f'{v:,.0f}'
@@ -69,8 +105,16 @@ B=st.sidebar.number_input('Available upfront budget (CHF)',min_value=0.,max_valu
 R=st.sidebar.number_input('Usable roof area (m²)',min_value=0.,max_value=5000.,value=150.,step=5.)
 profile=st.sidebar.selectbox('Demand profile (CESAR simulated)',list(profiles),index=list(profiles).index('1981-1990 – No retrofit'))
 st.sidebar.header('2 · Local electricity tariffs')
-ref_rows=tar.index[(tar.gemeindeName=='Lausanne')&(tar.kategorieName=='C2')].tolist();idx=ref_rows[0] if ref_rows else 0
-selected=st.sidebar.selectbox('ElCom 2027 reference tariff',options=list(tar.index),index=idx,format_func=lambda i:tar.loc[i,'label'])
+# First choose a municipality, then a tariff belonging only to that municipality.
+municipalities=(tar[['gemeindeNummer','gemeindeName','kanton']]
+                .drop_duplicates('gemeindeNummer').sort_values(['kanton','gemeindeName']))
+labels={int(q.gemeindeNummer):f'{q.gemeindeName} ({q.kanton})' for q in municipalities.itertuples()}
+ids=list(labels)
+bfs=st.sidebar.selectbox('Municipality',ids,index=ids.index(5586),format_func=lambda i:labels[i],key='municipality_fso')
+local=tar[tar.gemeindeNummer==bfs]
+choices=list(local.index)
+preferred=local.index[local.kategorieName=='C2'].tolist()
+selected=st.sidebar.selectbox('ElCom 2027 reference tariff',options=choices,index=choices.index(preferred[0]) if preferred else 0,format_func=lambda i:tar.loc[i,'label'],key=f'tariff_{bfs}')
 row=tar.loc[selected];proxy=float(row.price_proxy)
 st.sidebar.caption('ElCom category is an indicative proxy, not necessarily the avoidable tariff on your bill.')
 buy=st.sidebar.number_input('Avoidable purchase price (CHF/kWh)',min_value=0.,max_value=2.,value=proxy,step=.01,format='%.5f',key=f'buy_{selected}')
@@ -91,34 +135,75 @@ with st.sidebar.expander('Advanced parameters'):
     yield_scale=st.slider('PVGIS yield multiplier',.25,1.25,1.,.01)
     offset=st.selectbox('CESAR alignment hypothesis (fixed UTC offset)',[0,1,2],index=1)
 
-with st.expander('4 · Solar location and data',expanded=False):
-    st.write('Default: saved Lausanne PVGIS profile. For another site, load a PVGIS hourly JSON with full calendar years and PV power, or request a new series by coordinates.')
-    mode=st.radio('PVGIS source',['Saved Lausanne profile','Upload PVGIS JSON','Fetch PVGIS by coordinates'],horizontal=True)
-    solar_raw=raw
-    if mode=='Upload PVGIS JSON':
-        up=st.file_uploader('PVGIS hourly JSON',type=['json'])
-        if up is None:st.info('Upload a complete PVGIS series to continue.');st.stop()
-        try:solar_raw=json.load(up)
-        except Exception as e:st.error(f'Invalid JSON: {e}');st.stop()
-    elif mode=='Fetch PVGIS by coordinates':
-        c1,c2,c3,c4=st.columns(4)
-        lat=c1.number_input('Latitude',45.8,48.,46.52,format='%.4f');lon=c2.number_input('Longitude',5.8,10.6,6.63,format='%.4f');slope=c3.number_input('Slope (°)',0,90,30);aspect=c4.number_input('Azimuth (°; 0 = south)',-180,180,0);mount=st.selectbox('Mounting',['free','building'])
-        params=(lat,lon,slope,aspect,mount)
-        if st.button('Request PVGIS profile'):
-            try:
-                with st.spinner('Retrieving historical PVGIS series…'):st.session_state['pv_result']=(params,fetch_pvgis(*params))
-            except Exception as e:st.error(f'PVGIS request failed: {e}. Use the upload option or saved profile.')
-        if 'pv_result' not in st.session_state or st.session_state['pv_result'][0]!=params:st.info('Request a profile for these coordinates.');st.stop()
-        solar_raw=st.session_state['pv_result'][1]
-        st.download_button('Save retrieved JSON',json.dumps(solar_raw),'pvgis_hourly.json','application/json')
+with st.expander('4 · Solar location and data',expanded=True):
+    st.write('The selected ElCom municipality also determines the PVGIS location. Coordinates are a representative municipal point, not the exact roof.')
+    mode=st.radio('PVGIS source',['Automatic – selected municipality','Manual roof coordinates','Upload PVGIS JSON'],horizontal=True,key=f'solar_mode_{bfs}')
+    if mode!='Upload PVGIS JSON':
+        a,b,c=st.columns(3)
+        slope=a.number_input('Slope (°)',0,90,30,key='auto_slope')
+        aspect=b.number_input('Azimuth (°; 0 = south)',-180,180,0,key='auto_aspect')
+        mount=c.selectbox('Mounting',['free','building'],key='auto_mount')
+    if mode=='Automatic – selected municipality':
+        try:
+            if bfs==5586:
+                # Preserve the original reproducible Lausanne study point.
+                # Only use the saved JSON when the original technical settings match.
+                lat,lon=46.52,6.63
+                source='Saved Lausanne study point (PVGIS reference coordinates)'
+            else:
+                with st.spinner(f'Locating {labels[bfs]} using geo.admin.ch…'):
+                    lat,lon=municipality_coords(bfs,str(row.gemeindeName))
+                source='geo.admin.ch / swisstopo (FSO municipality match)'
+            st.caption(f'{labels[bfs]} · FSO {bfs} · {lat:.5f}°, {lon:.5f}° · {source}')
+            if bfs==5586 and (slope,aspect,mount)==(30,0,'free'):
+                loc=raw['inputs']['location']
+                if abs(float(loc['latitude'])-lat)>0.01 or abs(float(loc['longitude'])-lon)>0.01:
+                    raise ValueError('The original Lausanne JSON does not match the saved study coordinates.')
+                solar_raw=raw
+                st.success('Using the original Lausanne reference profile.')
+            else:
+                with st.spinner(f'Retrieving 2019–2023 PVGIS data for {labels[bfs]}…'):
+                    solar_raw=local_pvgis(round(lat,5),round(lon,5),slope,aspect,mount)
+                st.success(f'Location-specific PVGIS profile loaded for {labels[bfs]}.')
+        except Exception as e:
+            st.error(f'Automatic solar lookup failed for {labels[bfs]}: {e}')
+            st.info('Try again (rerun) or select manual roof coordinates / upload a matching PVGIS JSON. No Lausanne fallback is used.')
+            if st.button('Retry automatic lookup'): st.rerun()
+            st.stop()
+    elif mode=='Manual roof coordinates':
+        try: default_lat,default_lon=(46.52,6.63) if bfs==5586 else municipality_coords(bfs,str(row.gemeindeName))
+        except Exception: default_lat,default_lon=None,None
+        a,b=st.columns(2)
+        lat=a.number_input('Roof latitude',45.7,48.,value=default_lat,format='%.5f',key=f'lat_{bfs}')
+        lon=b.number_input('Roof longitude',5.8,10.7,value=default_lon,format='%.5f',key=f'lon_{bfs}')
+        st.warning('Manual coordinates are not checked against the municipality boundary. Confirm that they correspond to the selected restaurant.')
+        if lat is None or lon is None or not st.checkbox(f'These coordinates correspond to the restaurant in {labels[bfs]}',key=f'confirm_coords_{bfs}_{lat}_{lon}'):
+            st.stop()
+        try:
+            with st.spinner('Retrieving PVGIS at the specified roof location…'):
+                solar_raw=local_pvgis(round(lat,5),round(lon,5),slope,aspect,mount)
+        except Exception as e:
+            st.error(f'PVGIS request failed: {e}');st.stop()
+        st.caption(f'Manual roof location: {lat:.5f}°, {lon:.5f}° (user confirmed)')
+    else:
+        up=st.file_uploader('PVGIS hourly JSON for the selected municipality',type=['json'],key=f'uploaded_local_pv_{bfs}')
+        if up is None: st.info('Upload a complete PVGIS series to continue.');st.stop()
+        try:
+            solar_raw=json.loads(up.getvalue()); loc=solar_raw['inputs']['location']
+            lat,lon=float(loc['latitude']),float(loc['longitude'])
+            if not (45.7<=lat<=48 and 5.8<=lon<=10.7): raise ValueError('Coordinates outside the Swiss study area.')
+        except Exception as e: st.error(f'Invalid JSON: {e}');st.stop()
+        st.caption(f'Uploaded location: {lat:.5f}°, {lon:.5f}°')
+        st.warning('The uploaded location is not checked against the municipality boundary.')
+        if not st.checkbox(f'This PVGIS file corresponds to {labels[bfs]}',key=f'confirm_upload_{bfs}_{lat}_{lon}'): st.stop()
+    st.download_button('Save active PVGIS JSON',json.dumps(solar_raw),f'pvgis_{bfs}_hourly.json','application/json')
     st.json(solar_raw.get('inputs',{}),expanded=False)
-if mode=='Saved Lausanne profile' and row.gemeindeName!='Lausanne': st.warning('Selected electricity tariff is outside Lausanne but the solar profile is still Lausanne. Change the solar source for a location-specific estimate.')
 try:
     y,solar_years=get_solar(solar_raw,offset)
     p=Inputs(C,B,R,density,buy,sell,rate,opex,years,deg,fixed,variable,new,eligible,delay,yield_scale)
     m=make_model(y,profiles[profile],p);x,v=m.optimize();free_x,free_v=m.optimize(75);flow=m.flows(x)
 except Exception as e:st.error(f'Cannot calculate: {e}');st.stop()
-st.caption(f'PVGIS years: {solar_years} • Mean year-one yield: {y.sum(axis=1).mean()*yield_scale:,.0f} kWh/kWp • CESAR profile: {profile}')
+st.caption(f'Site: {labels[bfs]} · PVGIS coordinates: {lat:.5f}°, {lon:.5f}° · PVGIS years: {solar_years} • Mean year-one yield: {y.sum(axis=1).mean()*yield_scale:,.0f} kWh/kWp • CESAR profile: {profile}')
 if x>0:st.success('Model decision: INVEST — a feasible positive installation creates estimated financial value.')
 elif p.upper<2:st.warning('Model decision: DO NOT INVEST — no positive installation is feasible within the model (minimum 2 kWp).')
 else:st.warning('Model decision: DO NOT INVEST — no feasible positive size has a strictly positive estimated NPV.')
@@ -160,4 +245,4 @@ with tabs[3]:
     # independent direct computation
     st.write(f'Cross-check at the selected capacity: direct cash-flow NPV = {money(m.direct_npv(x))}; absolute difference = {abs(m.direct_npv(x)-v):.8f} CHF.')
 with tabs[4]:
-    st.markdown(f'''**Data and assumptions**\n\n- ElCom 2027 standard product, {row.label}; energy + network + taxes + surcharge, excluding meter charges. This may still include non-avoidable charges.\n- PVGIS historical modelled estimates, not measured production. Fixed UTC offset, cyclic year boundary; local leap day excluded.\n- CESAR (JASM, 2020): simulated profile scaled to annual consumption. Time zone and redistribution rights unconfirmed.\n- SFOE market data: Q1–Q3 2026 weighted mean {pv:.8f} CHF/kWh (rounded to 0.068 by default). Contract price can override. The exact 2027 quarter-hour remuneration regime and capacity-dependent floors are not modelled.\n- BNS 10-year rate {rf*100:.3f}% ({rate_date}); Damodaran July 2026 ERP 4.20%, assumed beta 1. Not a restaurant-specific WACC.\n- CAPEX: Bloch et al. (2026), p. 17; 2–75 kWp, pre-tax.\n- Subsidies: provisional November 2026 OEneR amendment, new rates for commissioning from April 2027; no local bonuses. Verify eligibility, definitive law and payment timing.\n- Degradation 0.5%: Jordan & Kurtz (2013); OPEX 0.03 CHF/kWh: benchmark including inverter provision (Stickelberger & Bucher, 2022).\n\n**Limitations:** no battery, no taxes, no financing structure, constant nominal tariffs/costs, zero terminal value, estimated roof density, continuous capacity rather than whole panels. Confirm site conditions, quote and bill before investment. See SOURCES.md for links and provenance.''')
+    st.markdown(f'''**Data and assumptions**\n\n- ElCom 2027 standard product, {row.label}; energy + network + taxes + surcharge, excluding meter charges. This may still include non-avoidable charges.\n- PVGIS historical modelled estimates, not measured production. Automatic location uses geo.admin.ch SearchServer and the exact FSO municipality identifier (Lausanne retains the study coordinates). A municipal point is not a roof assessment. Manual coordinates or uploads are user-confirmed, not boundary-verified. Fixed UTC offset, cyclic year boundary; local leap day excluded.\n- CESAR (JASM, 2020): simulated profile scaled to annual consumption. Time zone and redistribution rights unconfirmed.\n- SFOE market data: Q1–Q3 2026 weighted mean {pv:.8f} CHF/kWh (rounded to 0.068 by default). Contract price can override. The exact 2027 quarter-hour remuneration regime and capacity-dependent floors are not modelled.\n- BNS 10-year rate {rf*100:.3f}% ({rate_date}); Damodaran July 2026 ERP 4.20%, assumed beta 1. Not a restaurant-specific WACC.\n- CAPEX: Bloch et al. (2026), p. 17; 2–75 kWp, pre-tax.\n- Subsidies: provisional November 2026 OEneR amendment, new rates for commissioning from April 2027; no local bonuses. Verify eligibility, definitive law and payment timing.\n- Degradation 0.5%: Jordan & Kurtz (2013); OPEX 0.03 CHF/kWh: benchmark including inverter provision (Stickelberger & Bucher, 2022).\n\n**Limitations:** no battery, no taxes, no financing structure, constant nominal tariffs/costs, zero terminal value, estimated roof density, continuous capacity rather than whole panels. Confirm site conditions, quote and bill before investment. See SOURCES.md for links and provenance.''')
